@@ -1,293 +1,490 @@
 """
-自适应大邻域搜索 (ALNS) 模块
-对路径方案进行破坏-修复优化，包含车辆合并算子
+自适应大邻域搜索（ALNS）模块 — 强制车辆合并版
+位置索引精确删除 + 强制 close_route 仅与 merge_insert 配对
 """
 
-import random
 import numpy as np
-from copy import deepcopy
-from energy_cost import VEHICLE_PARAMS, compute_path_cost, choose_vehicle_type
+import random
+import copy
 import pickle
+from decode import compute_path_cost, choose_vehicle_type
+from energy_cost import VEHICLE_PARAMS, START_COST
 
-# 加载预处理数据（用于获取距离矩阵和时间窗）
+# ------------------- 加载数据 --------------------
 with open('preprocessed_data.pkl', 'rb') as f:
     data = pickle.load(f)
+
+virtual_df = data['virtual_df']
 dist_matrix = data['dist_matrix']
 
-# 导入 decode 模块中的辅助映射（用于客户时间窗）
-from decode import original_time_windows, virtual_customers
+orig_density = {}
+original_time_windows = {}
+for _, row in virtual_df.iterrows():
+    oid = row['original_id']
+    w = row['weight']
+    v = row['volume']
+    if oid not in orig_density:
+        orig_density[oid] = v / w if w > 0 else 1.0
+        original_time_windows[oid] = {'early': row['early'], 'late': row['late']}
 
-# ================== 算子权重与得分系统 ==================
+CONGESTION_PERIODS = [
+    (0.0, 1.0),
+    (3.5, 5.0),
+    (9.0, 11.0)
+]
+
 class ALNS:
-    def __init__(self, initial_solution, initial_cost, seed=42):
-        self.routes = deepcopy(initial_solution)
-        self.best_routes = deepcopy(initial_solution)
-        self.current_cost = initial_cost
-        self.best_cost = initial_cost
+    SERVICE_TIME = 1 / 3
 
-        self.destroy_weights = {
-            'random_removal': 1.0,
-            'related_removal': 1.0,
-            'worst_removal': 1.0,
-            'congested_removal': 1.0,
-            'time_window_removal': 1.0,
-            'close_route': 1.0
+    def __init__(self, initial_solution, initial_cost, max_iterations=1000):
+        self.initial_solution = copy.deepcopy(initial_solution)
+        self.initial_cost = initial_cost
+        self.max_iterations = max_iterations
+
+        self._normalize_solution(self.initial_solution)
+        self.current_solution = copy.deepcopy(self.initial_solution)
+        self.current_cost = sum(r['complete_cost'] for r in self.current_solution)
+        self.best_solution = copy.deepcopy(self.initial_solution)
+        self.best_cost = self.current_cost
+
+        self.destroy_ops = {
+            'random_remove': self.random_remove,
+            'related_remove': self.related_remove,
+            'worst_cost_remove': self.worst_cost_remove,
+            'congestion_remove': self.congestion_remove,
+            'tw_violation_remove': self.time_window_violation_remove,
+            'close_route': self.close_route      # 关闭路线
         }
-        self.repair_weights = {
-            'greedy_insert': 1.0,
-            'regret2_insert': 1.0,
-            'time_aware_insert': 1.0,
-            'merge_into_existing': 1.0
+        self.repair_ops = {
+            'greedy_insert': self.greedy_insert,
+            'regret2_insert': self.regret2_insert,
+            'tw_aware_insert': self.time_window_aware_insert,
+            'split_adjust': self.split_adjust_insert,
+            'merge_insert': self.merge_insert    # 合并插入（不开新车）
         }
-        self.destroy_scores = {k: 0 for k in self.destroy_weights}
-        self.repair_scores = {k: 0 for k in self.repair_weights}
-        self.destroy_counts = {k: 0 for k in self.destroy_weights}
-        self.repair_counts = {k: 0 for k in self.repair_weights}
 
-        self.rng = random.Random(seed)
+        self.destroy_w = {k: 1.0 for k in self.destroy_ops}
+        self.repair_w = {k: 1.0 for k in self.repair_ops}
+        self.destroy_score = {k: 0 for k in self.destroy_ops}
+        self.repair_score = {k: 0 for k in self.repair_ops}
+        self.destroy_cnt = {k: 0 for k in self.destroy_ops}
+        self.repair_cnt = {k: 0 for k in self.repair_ops}
 
-    def _get_available_counts(self, routes):
-        """计算当前方案下各车型剩余库存"""
-        used = {k: 0 for k in VEHICLE_PARAMS}
-        for r in routes:
-            used[r['vehicle_type']] += 1
-        return {k: VEHICLE_PARAMS[k]['count'] - used[k] for k in VEHICLE_PARAMS}
+        self.T = 0.2 * self.current_cost
+        self.cooling = 0.9975
+        self.phi = 0.8
+        self.update_interval = 50
+        self.history = [self.current_cost]
 
-    def _choose_destroy(self):
-        """轮盘赌选择破坏算子"""
-        total = sum(self.destroy_weights.values())
-        r = self.rng.random() * total
-        cumul = 0
-        for name, w in self.destroy_weights.items():
-            cumul += w
-            if r <= cumul:
-                return name
-        return 'random_removal'
+    # ------- 工具 (不变) -------
+    def _vol(self, orig_id, qty):
+        return qty * orig_density.get(orig_id, 1.0)
 
-    def _choose_repair(self):
-        """轮盘赌选择修复算子"""
-        total = sum(self.repair_weights.values())
-        r = self.rng.random() * total
-        cumul = 0
-        for name, w in self.repair_weights.items():
-            cumul += w
-            if r <= cumul:
-                return name
-        return 'greedy_insert'
+    def _update(self, route):
+        route['load_w'] = sum(route['quantities'])
+        route['load_v'] = sum(self._vol(o, q) for o, q in zip(route['route'], route['quantities']))
+        c, d = compute_path_cost(route['route'], route['quantities'], route['vehicle_type'])
+        route['complete_cost'] = c
+        route['cost_detail'] = d
 
-    def _update_weights(self):
-        """每50次迭代更新权重"""
-        for name in self.destroy_weights:
-            if self.destroy_counts[name] > 0:
-                self.destroy_weights[name] = (1 - 0.8) * self.destroy_weights[name] + \
-                    0.8 * (self.destroy_scores[name] / self.destroy_counts[name])
-        for name in self.repair_weights:
-            if self.repair_counts[name] > 0:
-                self.repair_weights[name] = (1 - 0.8) * self.repair_weights[name] + \
-                    0.8 * (self.repair_scores[name] / self.repair_counts[name])
-        # 重置分数和计数
-        self.destroy_scores = {k: 0 for k in self.destroy_weights}
-        self.repair_scores = {k: 0 for k in self.repair_weights}
-        self.destroy_counts = {k: 0 for k in self.destroy_weights}
-        self.repair_counts = {k: 0 for k in self.repair_weights}
+    def _normalize_solution(self, solution):
+        for r in solution:
+            if 'complete_cost' not in r or 'load_w' not in r or 'load_v' not in r:
+                self._update(r)
 
-    def _record_score(self, destroy_name, repair_name, score):
-        self.destroy_scores[destroy_name] += score
-        self.repair_scores[repair_name] += score
-        self.destroy_counts[destroy_name] += 1
-        self.repair_counts[repair_name] += 1
+    def _total_weight(self, solution):
+        return sum(sum(r['quantities']) for r in solution)
 
-    # ================== 破坏算子 ==================
-    def _destroy_random_removal(self, routes, q=0.2):
-        """随机移除 q*100% 的客户"""
-        all_items = []
-        for r in routes:
-            for orig_id, w in zip(r['route'], r['quantities']):
-                all_items.append((orig_id, w, r))
-        num_remove = max(1, int(len(all_items) * q))
+    # ---------- 位置索引精确删除 ----------
+    def _collect_all_items(self, sol):
+        items = []
+        for vi, r in enumerate(sol):
+            for pos, (orig, qty) in enumerate(zip(r['route'], r['quantities'])):
+                items.append((vi, pos, orig, qty))
+        return items
+
+    def _apply_removal(self, sol, indices_to_remove):
         removed = []
-        for _ in range(num_remove):
-            if not all_items:
-                break
-            idx = self.rng.randrange(len(all_items))
-            orig, w, parent = all_items.pop(idx)
-            # 从原路径删除
-            i = parent['route'].index(orig)  # 简化：假设唯一
-            del parent['route'][i]
-            del parent['quantities'][i]
-            # 更新车辆的载重信息
-            parent['load_w'] -= w
-            # 体积同步减（需要知道体积，可通过密度估算）
-            # 为简化，我们暂不更新 load_v，后续需要重新计算
-            removed.append((orig, w))
-        # 清理空车
-        new_routes = [r for r in routes if r['route']]
-        return new_routes, removed
+        groups = {}
+        for vi, pos, orig, qty in indices_to_remove:
+            groups.setdefault(vi, []).append((pos, orig, qty))
+        new_sol = []
+        for vi, r in enumerate(sol):
+            if vi not in groups:
+                new_sol.append(copy.deepcopy(r))
+                continue
+            to_del = sorted(groups[vi], key=lambda x: x[0], reverse=True)
+            rr = copy.deepcopy(r)
+            for pos, orig, qty in to_del:
+                del rr['route'][pos]
+                del rr['quantities'][pos]
+                removed.append((orig, qty))
+            if rr['route']:
+                self._update(rr)
+                new_sol.append(rr)
+        return new_sol, removed
 
-    def _destroy_close_route(self, routes):
-        """关闭一辆装载率最低的车辆，将其所有客户移除"""
-        if len(routes) <= 1:
-            return routes, []
-        # 计算每辆车的装载率（重量）
-        rates = []
-        for idx, r in enumerate(routes):
+    # ------- 破坏算子 -------
+    def random_remove(self, sol, ratio=0.15):
+        all_items = self._collect_all_items(sol)
+        if not all_items:
+            return sol, []
+        n = max(1, int(len(all_items) * ratio))
+        selected = random.sample(all_items, n)
+        return self._apply_removal(sol, selected)
+
+    def related_remove(self, sol, k=5):
+        info = []
+        for vi, r in enumerate(sol):
+            t = 0.0; pos = 0; q = sum(r['quantities'])
+            for pi, (orig, qty) in enumerate(zip(r['route'], r['quantities'])):
+                from energy_cost import arc_cost
+                arr, _, _ = arc_cost(pos, orig, t, q, r['vehicle_type'], dist_matrix)
+                info.append((vi, pi, orig, arr, qty))
+                tw = original_time_windows[orig]
+                t = max(arr, tw['early']) + self.SERVICE_TIME
+                q -= qty
+                pos = orig
+        if not info:
+            return sol, []
+        seed = random.choice(info)
+        sid, stime = seed[2], seed[3]
+        dists = []
+        for vi, pi, orig, atime, qty in info:
+            sd = dist_matrix.at[sid, orig] if sid != orig else 0
+            td = abs(atime - stime)
+            dists.append((sd + td * 10, vi, pi, orig, qty))
+        dists.sort()
+        selected = [(x[1], x[2], x[3], x[4]) for x in dists[:min(k, len(dists))]]
+        return self._apply_removal(sol, selected)
+
+    def worst_cost_remove(self, sol, k=5):
+        items = []
+        for vi, r in enumerate(sol):
+            base = r['complete_cost']
+            for pi, (orig, qty) in enumerate(zip(r['route'], r['quantities'])):
+                nr = r['route'][:pi] + r['route'][pi+1:]
+                nq = r['quantities'][:pi] + r['quantities'][pi+1:]
+                newc, _ = compute_path_cost(nr, nq, r['vehicle_type']) if nr else (START_COST, {})
+                items.append((base - newc, vi, pi, orig, qty))
+        if not items:
+            return sol, []
+        items.sort(reverse=True, key=lambda x: x[0])
+        selected = [(x[1], x[2], x[3], x[4]) for x in items[:min(k, len(items))]]
+        return self._apply_removal(sol, selected)
+
+    def congestion_remove(self, sol):
+        to_remove = []
+        for vi, r in enumerate(sol):
+            t = 0.0; pos = 0; q = sum(r['quantities'])
+            for pi, (orig, qty) in enumerate(zip(r['route'], r['quantities'])):
+                from energy_cost import arc_cost
+                arr, _, _ = arc_cost(pos, orig, t, q, r['vehicle_type'], dist_matrix)
+                if any(st <= arr < en for st, en in CONGESTION_PERIODS):
+                    to_remove.append((vi, pi, orig, qty))
+                tw = original_time_windows[orig]
+                t = max(arr, tw['early']) + self.SERVICE_TIME
+                q -= qty
+                pos = orig
+        if not to_remove:
+            all_items = self._collect_all_items(sol)
+            if all_items:
+                return self._apply_removal(sol, random.sample(all_items, 1))
+            return sol, []
+        if len(to_remove) > 10:
+            to_remove = random.sample(to_remove, 10)
+        return self._apply_removal(sol, to_remove)
+
+    def time_window_violation_remove(self, sol, max_remove=5):
+        viol = []
+        for vi, r in enumerate(sol):
+            t = 0.0; pos = 0; q = sum(r['quantities'])
+            for pi, (orig, qty) in enumerate(zip(r['route'], r['quantities'])):
+                from energy_cost import arc_cost
+                arr, _, _ = arc_cost(pos, orig, t, q, r['vehicle_type'], dist_matrix)
+                tw = original_time_windows[orig]
+                wait = max(0.0, tw['early'] - arr)
+                late = max(0.0, arr - tw['late'])
+                penalty = wait * 20 + late * 50
+                if penalty > 1e-6:
+                    viol.append((penalty, vi, pi, orig, qty))
+                t = max(arr, tw['early']) + self.SERVICE_TIME
+                q -= qty
+                pos = orig
+        if not viol:
+            all_items = self._collect_all_items(sol)
+            if all_items:
+                return self._apply_removal(sol, random.sample(all_items, 1))
+            return sol, []
+        viol.sort(reverse=True, key=lambda x: x[0])
+        selected = [(x[1], x[2], x[3], x[4]) for x in viol[:max_remove]]
+        return self._apply_removal(sol, selected)
+
+    def close_route(self, sol):
+        if len(sol) <= 1:
+            return sol, []
+        ratios = []
+        for idx, r in enumerate(sol):
+            w = sum(r['quantities'])
+            v = sum(self._vol(o, q) for o, q in zip(r['route'], r['quantities']))
+            Q = VEHICLE_PARAMS[r['vehicle_type']]['Q']
+            U = VEHICLE_PARAMS[r['vehicle_type']]['U']
+            ratios.append((min(w/Q, v/U), idx))
+        ratios.sort()
+        idx = ratios[0][1]
+        removed = list(zip(sol[idx]['route'], sol[idx]['quantities']))
+        new_sol = [r for i, r in enumerate(sol) if i != idx]
+        return new_sol, removed
+
+    # ------- 修复核心 -------
+    def _insert_one(self, sol, orig, qty, allow_new):
+        best_delta = float('inf')
+        best_route = None; best_pos = None; best_new_k = None
+        for ri, r in enumerate(sol):
             k = r['vehicle_type']
-            Qk = VEHICLE_PARAMS[k]['Q']
-            load = sum(r['quantities'])
-            rates.append((load / Qk, idx))
-        rates.sort(key=lambda x: x[0])
-        # 随机选择前50%低装载率中的一辆
-        top_n = max(1, len(routes) // 2)
-        selected_idx = rates[self.rng.randint(0, top_n)][1]
-        removed_vehicle = routes[selected_idx]
-        removed_customers = list(zip(removed_vehicle['route'], removed_vehicle['quantities']))
-        # 从方案中移除该车
-        new_routes = [r for i, r in enumerate(routes) if i != selected_idx]
-        return new_routes, removed_customers
+            par = VEHICLE_PARAMS[k]
+            if sum(r['quantities']) + qty > par['Q']: continue
+            if sum(self._vol(o, q) for o, q in zip(r['route'], r['quantities'])) + self._vol(orig, qty) > par['U']: continue
+            oldc = r['complete_cost']
+            for pos in range(len(r['route']) + 1):
+                nr = r['route'][:pos] + [orig] + r['route'][pos:]
+                nq = r['quantities'][:pos] + [qty] + r['quantities'][pos:]
+                newc, _ = compute_path_cost(nr, nq, k)
+                d = newc - oldc
+                if d < best_delta:
+                    best_delta = d; best_route = ri; best_pos = pos
+        if allow_new:
+            add_v = self._vol(orig, qty)
+            nk = choose_vehicle_type(qty, add_v, {k: p['count'] for k, p in VEHICLE_PARAMS.items()})
+            if nk is not None:
+                newc, _ = compute_path_cost([orig], [qty], nk)
+                d = newc
+                if d < best_delta:
+                    best_delta = d; best_route = -1; best_pos = 0; best_new_k = nk
+        if best_route == -1 and best_new_k is not None:
+            nr = {'vehicle_type': best_new_k, 'route': [orig], 'quantities': [qty]}
+            self._update(nr)
+            sol.append(nr)
+            return True
+        elif best_route is not None:
+            r = sol[best_route]
+            r['route'].insert(best_pos, orig)
+            r['quantities'].insert(best_pos, qty)
+            self._update(r)
+            return True
+        return False
 
-    # 其它破坏算子暂时简化，可根据设计补充
-    # 这里我们重点实现 close_route + merge 组合
+    def _force_insert(self, sol, orig_id, qty, allow_new):
+        if self._insert_one(sol, orig_id, qty, allow_new): return True
+        if qty < 1e-4: return False
+        q1 = qty / 2.0; q2 = qty - q1
+        return (self._force_insert(sol, orig_id, q1, allow_new) and
+                self._force_insert(sol, orig_id, q2, allow_new))
 
-    # ================== 修复算子 ==================
-    def _repair_greedy_insert(self, routes, removed):
-        """贪心插入：逐个插入到成本增加最小的位置"""
-        for orig, w in removed:
-            best_delta = float('inf')
-            best_route_idx = None
-            best_pos = None
-            # 尝试插入现有车辆
-            for r_idx, r in enumerate(routes):
-                k = r['vehicle_type']
-                params = VEHICLE_PARAMS[k]
-                # 计算该客户体积（通过原客户密度）
-                # 简化：从虚拟客户中获取平均体积重量比
-                # 这里需要一个密度映射，先略过，直接使用重量估算体积，或者从原始数据获取
-                # 临时方案：取虚拟客户中该 orig 的任意一条记录获取体积-重量比
-                density = 1.0  # placeholder，实际应计算
-                for vid, vinfo in virtual_customers.items():
-                    if vinfo['original_id'] == orig:
-                        density = vinfo['volume'] / vinfo['weight'] if vinfo['weight'] > 0 else 1
-                        break
-                est_vol = w * density
-                if r['load_w'] + w > params['Q'] or (r.get('load_v', 0) + est_vol) > params['U']:
-                    continue
-                old_cost = r['complete_cost']
+    def _repair_all(self, sol, removed, allow_new):
+        for orig, qty in removed:
+            if not self._force_insert(sol, orig, qty, allow_new):
+                return False
+        return True
+
+    def greedy_insert(self, sol, removed, allow_new=True):
+        if self._repair_all(sol, removed, allow_new): return sol
+        return None
+
+    def regret2_insert(self, sol, removed, allow_new=True):
+        regrets = []
+        for orig, qty in removed:
+            best = float('inf'); second = float('inf')
+            for r in sol:
+                k = r['vehicle_type']; par = VEHICLE_PARAMS[k]
+                if sum(r['quantities']) + qty > par['Q']: continue
+                if sum(self._vol(o, q) for o, q in zip(r['route'], r['quantities'])) + self._vol(orig, qty) > par['U']: continue
+                oldc = r['complete_cost']
                 for pos in range(len(r['route']) + 1):
-                    new_route = r['route'][:]
-                    new_route.insert(pos, orig)
-                    new_qty = r['quantities'][:]
-                    new_qty.insert(pos, w)
-                    new_cost, _ = compute_path_cost(new_route, new_qty, k)
-                    delta = new_cost - old_cost
-                    if delta < best_delta:
-                        best_delta = delta
-                        best_route_idx = r_idx
-                        best_pos = pos
-            # 考虑开新车
-            available = self._get_available_counts(routes)
-            # 选择车型
-            new_k = choose_vehicle_type(w, est_vol, available)
-            if new_k is not None:
-                new_cost, _ = compute_path_cost([orig], [w], new_k)
-                delta = new_cost
-                if delta < best_delta:
-                    best_delta = delta
-                    best_route_idx = -1
-                    best_pos = 0
-                    best_new_k = new_k
+                    nr = r['route'][:pos] + [orig] + r['route'][pos:]
+                    nq = r['quantities'][:pos] + [qty] + r['quantities'][pos:]
+                    newc, _ = compute_path_cost(nr, nq, k)
+                    d = newc - oldc
+                    if d < best: second = best; best = d
+                    elif d < second: second = d
+            if allow_new:
+                add_v = self._vol(orig, qty)
+                nk = choose_vehicle_type(qty, add_v, {k: p['count'] for k, p in VEHICLE_PARAMS.items()})
+                if nk is not None:
+                    newc, _ = compute_path_cost([orig], [qty], nk)
+                    d = newc
+                    if d < best: second = best; best = d
+                    elif d < second: second = d
+            reg = second - best if second < float('inf') else 1e9
+            regrets.append((reg, orig, qty))
+        regrets.sort(reverse=True, key=lambda x: x[0])
+        for _, orig, qty in regrets:
+            if not self._force_insert(sol, orig, qty, allow_new): return None
+        return sol
 
-            if best_route_idx == -1:  # 开新车
-                new_r = {
-                    'vehicle_type': best_new_k,
-                    'route': [orig],
-                    'quantities': [w],
-                    'load_w': w,
-                    'load_v': est_vol,
-                    'complete_cost': best_cost,
-                    'cost_detail': {}  # 可后续补全
-                }
-                # 重新计算实际成本
-                cost, detail = compute_path_cost([orig], [w], best_new_k)
-                new_r['complete_cost'] = cost
-                new_r['cost_detail'] = detail
-                routes.append(new_r)
+    def time_window_aware_insert(self, sol, removed, allow_new=True):
+        for orig, qty in removed:
+            best_delta = float('inf')
+            best_route = None; best_pos = None; best_new_k = None
+            for ri, r in enumerate(sol):
+                k = r['vehicle_type']; par = VEHICLE_PARAMS[k]
+                if sum(r['quantities']) + qty > par['Q']: continue
+                if sum(self._vol(o, q) for o, q in zip(r['route'], r['quantities'])) + self._vol(orig, qty) > par['U']: continue
+                oldc = r['complete_cost']
+                for pos in range(len(r['route']) + 1):
+                    nr = r['route'][:pos] + [orig] + r['route'][pos:]
+                    nq = r['quantities'][:pos] + [qty] + r['quantities'][pos:]
+                    newc, ndet = compute_path_cost(nr, nq, k)
+                    adj = newc + (ndet['wait'] + ndet['late']) * 0.5
+                    d = adj - oldc
+                    if d < best_delta: best_delta = d; best_route = ri; best_pos = pos
+            if allow_new:
+                add_v = self._vol(orig, qty)
+                nk = choose_vehicle_type(qty, add_v, {k: p['count'] for k, p in VEHICLE_PARAMS.items()})
+                if nk is not None:
+                    newc, ndet = compute_path_cost([orig], [qty], nk)
+                    adj = newc + (ndet['wait'] + ndet['late']) * 0.5
+                    d = adj
+                    if d < best_delta: best_delta = d; best_route = -1; best_pos = 0; best_new_k = nk
+            if best_route == -1 and best_new_k is not None:
+                nr = {'vehicle_type': best_new_k, 'route': [orig], 'quantities': [qty]}
+                self._update(nr); sol.append(nr)
+            elif best_route is not None:
+                r = sol[best_route]; r['route'].insert(best_pos, orig); r['quantities'].insert(best_pos, qty); self._update(r)
             else:
-                r = routes[best_route_idx]
-                r['route'].insert(best_pos, orig)
-                r['quantities'].insert(best_pos, w)
-                r['load_w'] += w
-                r['load_v'] += est_vol
-                cost, detail = compute_path_cost(r['route'], r['quantities'], r['vehicle_type'])
-                r['complete_cost'] = cost
-                r['cost_detail'] = detail
-        return routes
+                if not self._force_insert(sol, orig, qty, allow_new): return None
+        return sol
 
-    def _repair_merge_into_existing(self, routes, removed):
-        """专门配合 close_route：尝试将移除的客户合并到剩余车辆中"""
-        # 与贪心插入类似，但不允许开新车（否则合并无意义）
-        # 实际可复用贪心插入逻辑，但限制不开新车
-        # 为简化，直接调用贪心插入并传入一个标志位，此处略
-        return self._repair_greedy_insert(routes, removed)  # 简化
+    def split_adjust_insert(self, sol, removed, allow_new=True):
+        if self._repair_all(sol, removed, allow_new): return sol
+        return None
 
-    # ================== 主优化循环 ==================
-    def run(self, iterations=200, T0=None, cooling_rate=0.9975):
-        if T0 is None:
-            T0 = 0.05 * self.current_cost
-        T = T0
-        for it in range(iterations):
-            destroy_name = self._choose_destroy()
-            repair_name = self._choose_repair()
+    def merge_insert(self, sol, removed):
+        if self._repair_all(sol, removed, allow_new=False): return sol
+        return None
 
-            # 备份
-            old_routes = deepcopy(self.routes)
-            old_cost = self.current_cost
+    # ------- 主循环 (强制 close_route 绑定 merge_insert) -------
+    # ------- 主循环（精简输出 + 定期保存） -------
+    def run(self, save_path_prefix='alns_intermediate'):
+        print(f"ALNS 开始，初始成本 {self.current_cost:.2f}，初始重量 {self._total_weight(self.current_solution):.2f}")
+        print(f"最大迭代次数: {self.max_iterations}")
+        print("=" * 60)
 
-            # 破坏
-            if destroy_name == 'random_removal':
-                new_routes, removed = self._destroy_random_removal(old_routes, q=0.2)
-            elif destroy_name == 'close_route':
-                new_routes, removed = self._destroy_close_route(old_routes)
+        for it in range(self.max_iterations):
+            # 若选择 close_route，则强制绑定 merge_insert（不开新车）
+            dname = self._select_operator(self.destroy_ops, self.destroy_w)
+            if dname == 'close_route':
+                rname = 'merge_insert'
             else:
-                new_routes, removed = self._destroy_random_removal(old_routes, q=0.15)  # 默认随机
+                rname = self._select_operator(self.repair_ops, self.repair_w)
 
-            # 修复
-            if repair_name == 'greedy_insert':
-                repaired_routes = self._repair_greedy_insert(new_routes, removed)
-            elif repair_name == 'merge_into_existing':
-                repaired_routes = self._repair_merge_into_existing(new_routes, removed)
-            else:
-                repaired_routes = self._repair_greedy_insert(new_routes, removed)  # 默认贪心
+            self.destroy_cnt[dname] += 1
+            self.repair_cnt[rname] += 1
 
-            if not repaired_routes:
-                # 修复失败，回退
-                self.routes = old_routes
+            before_w = self._total_weight(self.current_solution)
+            work_sol = copy.deepcopy(self.current_solution)
+            self._normalize_solution(work_sol)
+
+            destroy_op = self.destroy_ops[dname]
+            damaged, removed = destroy_op(work_sol)
+            if not removed:
                 continue
 
-            new_cost = sum(r['complete_cost'] for r in repaired_routes)
+            repair_op = self.repair_ops[rname]
+            repaired = repair_op(copy.deepcopy(damaged), removed)
+            if repaired is None:
+                continue
 
-            # 接受判断
-            if new_cost < self.current_cost:
-                self.routes = repaired_routes
-                self.current_cost = new_cost
-                score = 5 if new_cost < self.best_cost else 2
-                if new_cost < self.best_cost:
-                    self.best_routes = deepcopy(repaired_routes)
-                    self.best_cost = new_cost
+            for r in repaired:
+                self._update(r)
+
+            after_w = self._total_weight(repaired)
+            # 重量不一致时打印警告（这是您要求保留的检查性打印）
+            if abs(after_w - before_w) > 0.5:
+                print(f"Iter {it+1}: {dname}+{rname} **重量不一致** ({before_w:.1f}->{after_w:.1f}), 跳过")
+                continue
+
+            new_cost = sum(r['complete_cost'] for r in repaired)
+            delta = new_cost - self.current_cost
+
+            accept = False
+            if delta < 0:
+                accept = True
             else:
-                delta = new_cost - self.current_cost
-                if T > 1e-6 and self.rng.random() < np.exp(-delta / T):
-                    self.routes = repaired_routes
-                    self.current_cost = new_cost
-                    score = 2
+                prob = np.exp(-delta / self.T) if self.T > 1e-6 else 0
+                if random.random() < prob:
+                    accept = True
+
+            # 每代核心信息输出
+            status = "接受" if accept else "拒绝"
+            best_flag = "√" if (accept and new_cost < self.best_cost) else ""
+            print(f"Iter {it+1:4d}: {dname}+{rname} | new_cost={new_cost:.2f} | delta={delta:.2f} | {status} | T={self.T:.2f} {best_flag}")
+
+            if accept:
+                self.current_solution = repaired
+                self.current_cost = new_cost
+                if new_cost < self.best_cost:
+                    self.best_solution = copy.deepcopy(repaired)
+                    self.best_cost = new_cost
+                    self.destroy_score[dname] += 10
+                    self.repair_score[rname] += 10
+                    print(f"  >>> 新最优成本: {new_cost:.2f}")
                 else:
-                    score = 0
+                    if delta < 0:
+                        self.destroy_score[dname] += 5
+                        self.repair_score[rname] += 5
+                    else:
+                        self.destroy_score[dname] += 2
+                        self.repair_score[rname] += 2
 
-            self._record_score(destroy_name, repair_name, score)
+            self.T *= self.cooling
+            self.history.append(self.current_cost)
 
-            T *= cooling_rate
-
-            # 每50次迭代更新权重
-            if (it + 1) % 50 == 0:
+            # 定期更新权重
+            if (it + 1) % self.update_interval == 0:
                 self._update_weights()
 
-        return self.best_routes, self.best_cost
+            # 每50代保存中间结果
+            if (it + 1) % 50 == 0:
+                inter_file = f"{save_path_prefix}_iter{it+1}.pkl"
+                with open(inter_file, 'wb') as f:
+                    pickle.dump({
+                        'best_solution': self.best_solution,
+                        'best_cost': self.best_cost,
+                        'current_cost': self.current_cost,
+                        'iteration': it + 1,
+                        'history': self.history
+                    }, f)
+                print(f"  [已保存中间结果至 {inter_file}]")
+
+        final_w = self._total_weight(self.best_solution)
+        print("=" * 60)
+        print(f"ALNS 完成，最优成本 {self.best_cost:.2f}，最终重量 {final_w:.1f}")
+        return self.best_solution, self.best_cost
+
+    def _select_operator(self, ops, weights):
+        total = sum(weights.values())
+        r = random.uniform(0, total)
+        cum = 0
+        for name, w in weights.items():
+            cum += w
+            if r <= cum:
+                return name
+        return list(ops.keys())[0]
+
+    def _update_weights(self):
+        for d in self.destroy_ops:
+            if self.destroy_cnt[d] > 0:
+                avg = self.destroy_score[d] / self.destroy_cnt[d]
+                self.destroy_w[d] = (1 - self.phi) * self.destroy_w[d] + self.phi * avg
+            self.destroy_score[d] = 0; self.destroy_cnt[d] = 0
+        for r in self.repair_ops:
+            if self.repair_cnt[r] > 0:
+                avg = self.repair_score[r] / self.repair_cnt[r]
+                self.repair_w[r] = (1 - self.phi) * self.repair_w[r] + self.phi * avg
+            self.repair_score[r] = 0; self.repair_cnt[r] = 0
+
+
+def optimize_with_alns(initial_solution, initial_cost, max_iterations=1000):
+    alns = ALNS(initial_solution, initial_cost, max_iterations)
+    return alns.run()
